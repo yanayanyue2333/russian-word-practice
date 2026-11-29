@@ -1,0 +1,6 @@
+// Creates an audit input for actual visual inspection, never an automatic approval.
+const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const base=path.resolve(__dirname,'..'),output=path.resolve(process.argv[2]||path.join(base,'outputs/review-input.json'));
+const q=JSON.parse(fs.readFileSync(path.join(base,'data/image-queue.json'))),p=JSON.parse(fs.readFileSync(path.join(base,'data/progress.json'))),entries=new Map(p.entries.map(e=>[e.id,e]));
+const rows=Object.values(q.tasks).filter(t=>t.status==='review').sort((a,b)=>b.priority-a.priority).map((t,index)=>{const e=entries.get(t.id),file=t.legacyEvidence&&!t.candidate.file?path.resolve(base,t.legacyEvidence):path.join(base,'data/image-candidates',t.candidate.file);return {index,id:t.id,lemma:t.lemma,meaning:t.meaning,pos:e?.pos||t.pos,usage:e?.raw?.用法,example:e?.raw?.例句,file,exists:fs.existsSync(file),sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),candidate:t.candidate,previousReviews:t.reviews||[]}});
+fs.mkdirSync(path.dirname(output),{recursive:true});fs.writeFileSync(output,JSON.stringify({at:new Date().toISOString(),rows},null,2));console.log(output+' · '+rows.length+' actual candidates');

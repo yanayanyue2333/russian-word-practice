@@ -1,0 +1,7 @@
+const fs=require('fs'),path=require('path');
+const base=path.resolve(__dirname,'..'),p=JSON.parse(fs.readFileSync(path.join(base,'data/progress.json'))),q=JSON.parse(fs.readFileSync(path.join(base,'data/image-queue.json')));
+const tasks=p.entries.map(e=>q.tasks[e.id]),counts={waiting:0,fetching:0,review:0,complete:0,failed:0,load_failed:0};
+for(const t of tasks){if(!t)throw Error('词条未入队');counts[t.status]=(counts[t.status]||0)+1}
+const completed=p.entries.filter(e=>e.image?.data),mismatches=completed.filter(e=>q.tasks[e.id]?.status!=='complete').map(e=>({id:e.id,status:q.tasks[e.id]?.status}));
+const result={capturedAt:new Date().toISOString(),total:p.entries.length,imagesInVocabulary:completed.length,remaining:p.entries.length-completed.length,queueCounts:counts,queueTotal:Object.values(counts).reduce((a,b)=>a+b,0),paused:q.paused,pauseReason:q.pauseReason||null,nextNetworkAt:q.nextNetworkAt||null,completedStateMismatches:mismatches,failures:tasks.filter(t=>t.status==='failed').map(t=>({id:t.id,lemma:t.lemma,reason:t.reason})),waitingAfterFailure:tasks.filter(t=>t.status==='waiting'&&t.attempts>0).map(t=>({lemma:t.lemma,attempts:t.attempts,reason:t.reason,retryAt:t.retryAt})),publishedWords:completed.map(e=>({id:e.id,word:e.word,meaning:e.answer}))};
+const output=process.argv[2];if(output)fs.writeFileSync(path.resolve(output),JSON.stringify(result,null,2));console.log(JSON.stringify({...result,failures:result.failures.slice(0,3),publishedWords:undefined},null,2));

@@ -1,0 +1,31 @@
+// Persistent, serial acquisition/publication worker. Never promotes an unreviewed lookup.
+const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const base=path.resolve(__dirname,'..'),read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+const progress=path.join(__dirname,'progress.json'),log=path.join(__dirname,'events.jsonl');
+const lock=path.join(__dirname,'worker.lock');try{fs.writeFileSync(lock,String(process.pid),{flag:'wx'})}catch(e){console.error('已有批处理锁。请先确认原进程已退出，再处理遗留锁：'+lock);process.exit(2)}process.on('exit',()=>{try{fs.unlinkSync(lock)}catch{}});
+
+const wait=ms=>new Promise(r=>setTimeout(r,ms)),hash=s=>crypto.createHash('sha256').update(s).digest('hex');
+function atomic(file,data){fs.writeFileSync(file+'.tmp',JSON.stringify(data));let error;for(let n=0;n<10;n++){try{fs.renameSync(file+'.tmp',file);return}catch(e){error=e;if(!['EPERM','EBUSY','EACCES'].includes(e.code))throw e;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100*(n+1))}}throw error}
+const entries=read(path.join(base,'data/progress.json')).entries;
+let state=fs.existsSync(progress)?read(progress):{version:1,tasks:{}};
+const approved=read(path.join(__dirname,'reviewed.json'));
+const contentFile=path.join(base,'assets/batch-content.json');let content=fs.existsSync(contentFile)?read(contentFile):{records:[]};
+function key(id,kind){return kind+':'+id}
+for(const e of entries)for(const kind of ['image','morphology']){const k=key(e.id,kind);if(!state.tasks[k])state.tasks[k]={id:e.id,senseId:e.id,lemma:e.lemma,meaning:e.answer,kind,status:kind==='image'&&e.image?.data||kind==='morphology'&&e.morphology?.status==='已核实'?'complete':'pending',attempts:0};if(state.tasks[k].status==='processing')state.tasks[k].status='pending'}
+function save(t,event){t.updatedAt=new Date().toISOString();atomic(progress,state);fs.appendFileSync(log,JSON.stringify({at:t.updatedAt,id:t.id,kind:t.kind,event,status:t.status,reason:t.reason})+'\n')}
+async function retrieve(url,t){let error;for(let i=0;i<3;i++){t.attempts++;try{const r=await fetch(url,{headers:{'User-Agent':'RussianVocabularyLearning/1.0 (local educational research)'},signal:AbortSignal.timeout(12000)});if(!r.ok)throw Error('HTTP '+r.status+' '+url);return Buffer.from(await r.arrayBuffer())}catch(e){error=e;t.reason=e.message;save(t,'retry');await wait((i+1)*1500)}}throw error}
+(async()=>{let processed=0,failures=0;const limit=Number(process.argv.find(a=>a.startsWith('--limit='))?.split('=')[1]||25),query=process.argv.includes('--query');
+const queue=Object.values(state.tasks).filter(t=>t.status==='pending'||(t.status==='review'&&approved.some(r=>r.id===t.id&&r.kind===t.kind))||(process.argv.includes('--retry')&&t.status==='failed')).sort((a,b)=>Number(!!approved.find(r=>r.id===b.id&&r.kind===b.kind))-Number(!!approved.find(r=>r.id===a.id&&r.kind===a.kind)));
+for(const t of queue){if(processed>=limit||failures>=3)break;const recipe=approved.find(r=>r.id===t.id&&r.kind===t.kind);if(!recipe&&!query)continue;if(process.argv.includes('--images')&&t.kind!=='image')continue;if(process.argv.includes('--morphology')&&t.kind!=='morphology')continue;processed++;t.status='processing';save(t,'start');
+try{if(recipe){if(recipe.review.status!=='verified')throw Error('Recipe has not been reviewed');let record=content.records.find(r=>r.id===t.id);if(!record){record={id:t.id,meaning:t.meaning};content.records.push(record)}
+if(t.kind==='image'){const file=path.resolve(base,recipe.asset);if(!file.startsWith(base+path.sep))throw Error('Invalid asset path');if(!fs.existsSync(file)){if(!recipe.download)throw Error('Missing asset and download URL');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,await retrieve(recipe.download,t))}const bytes=fs.readFileSync(file);if(!bytes.length)throw Error('Empty image');record.image={data:'data:'+recipe.mime+';base64,'+bytes.toString('base64'),source:recipe.source,license:recipe.license,review:recipe.review,entryId:t.id,senseId:t.id,sha256:hash(bytes),asset:recipe.asset};}
+else{if(recipe.morphology.parts.map(x=>x.text).join('')!==t.lemma)throw Error('Morphemes do not reproduce lemma');record.morphology=recipe.morphology}
+atomic(contentFile,content);t.status='complete';t.reason=null;save(t,'published');
+}else if(t.kind==='image'){
+const api=new URL('https://commons.wikimedia.org/w/api.php');for(const [k,v] of Object.entries({action:'query',format:'json',generator:'search',gsrsearch:t.lemma+' filetype:bitmap',gsrnamespace:'6',gsrlimit:'3',prop:'imageinfo',iiprop:'url|extmetadata|mime',iiurlwidth:'800'}))api.searchParams.set(k,v);
+const info=JSON.parse((await retrieve(api.href,t)).toString());const candidates=Object.values(info.query?.pages||{}).flatMap(p=>(p.imageinfo||[]).map(i=>({...i,title:p.title}))).filter(i=>/image\/(jpeg|png)/.test(i.mime)&&/CC0|CC BY|Public domain/i.test(i.extmetadata?.LicenseShortName?.value||''));
+if(!candidates.length)throw Error('未检索到许可明确的位图候选，未强行配图');const selected=candidates[0],bytes=await retrieve(selected.thumburl||selected.url,t);const file=path.join(__dirname,'candidates',hash(t.id)+(selected.mime==='image/png'?'.png':'.jpg'));fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes);t.evidence=file;t.candidate=selected;t.status='review';t.reason='已下载有许可候选图；尚未目视核对具体义项，不能计为完成';save(t,'candidate_acquired');
+}else{const url='https://ru.wiktionary.org/wiki/'+encodeURIComponent(t.lemma),file=path.join(__dirname,'sources',hash(url)+'.html');fs.mkdirSync(path.dirname(file),{recursive:true});if(!fs.existsSync(file))fs.writeFileSync(file,await retrieve(url,t));t.source=url;t.evidence=file;t.status='review';t.reason='已取得词典页面；尚需核对俄语义项、词素划分和中文教学解释，未发布为已核实';save(t,'source_acquired')}
+}catch(e){failures++;t.status='failed';t.reason=e.message;save(t,'failed')}await wait(1200)}
+state.summary={total:entries.length,image:{complete:0,pending:0,processing:0,review:0,failed:0},morphology:{complete:0,pending:0,processing:0,review:0,failed:0}};for(const t of Object.values(state.tasks))state.summary[t.kind][t.status]=(state.summary[t.kind][t.status]||0)+1;atomic(progress,state);atomic(path.join(base,'assets/batch-status.json'),state.summary);console.log(JSON.stringify({processed,failures,summary:state.summary}));
+})().catch(e=>{console.error(e);process.exitCode=1});

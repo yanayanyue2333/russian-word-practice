@@ -1,0 +1,14 @@
+{
+  "name": "russian-word-practice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first Russian vocabulary practice for Chinese learners",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "prestart": "node init-data.cjs",
+    "start": "node server.cjs",
+    "test": "node tests/core.test.cjs && node tests/learning.cjs && node --test tests/live-images-client.test.cjs && node tests/morphology-status.cjs && node tests/public-smoke.cjs"
+  }
+}
